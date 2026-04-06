@@ -1,0 +1,1423 @@
+---
+title: "Taming Google Analytics Data: A Modern R Data Pipeline"
+subtitle: "Participant Handout — BigQuery → Parquet → Arrow → DuckDB → Logistic Regression"
+author: "Digital Marketing Data Workshop"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    toc-float: true
+    theme: flatly
+    code-fold: false
+    highlight-style: github
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+## About This Handout
+
+This handout is your step-by-step guide for today's workshop. Follow along with
+the slides and run each code chunk in order. Each section maps directly to a phase
+of the presentation.
+
+**The pipeline we're building:**
+
+1. **Extract** — Pull raw GA4 event data from BigQuery, flattening the nested schema
+   entirely in the cloud before a single byte crosses the wire
+2. **Analyze** — Work with the flat Parquet extract locally using Arrow + DuckDB —
+   no RAM limits, no ongoing cloud costs
+3. **Model** — Predict purchase behavior with logistic regression
+
+::: {.callout-note title="Prerequisites — What You Need Before Starting"}
+**Phase 1 (Steps 1–3) requires live GCP credentials. Before the workshop begins:**
+
+- A Google account with **Viewer + Job User** access to a BigQuery project
+- Positron or RStudio installed
+- This file (`workshop_participant_handout.qmd`) open in your editor
+- R packages installed: `bigrquery`, `DBI`, `duckdb`, `arrow`, `dplyr`, `dbplyr`, `httpuv`
+
+**From Phase 2 onward, everything runs locally** — no cloud credentials, no internet
+required.
+:::
+
+---
+
+## Setup: Load Libraries
+
+Run this chunk first. It checks for missing packages, installs them if needed, and
+loads all dependencies in one shot. You will see messages in the console only if a
+package needs to be installed.
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+
+required_packages <- c(
+  "bigrquery",  # BigQuery authentication and DBI driver
+  "DBI",        # Generic database interface (works with BQ and DuckDB)
+  "duckdb",     # Embedded analytical SQL engine
+  "arrow",      # Parquet I/O and columnar in-memory format
+  "dplyr",      # Data wrangling grammar
+  "dbplyr",     # Translates dplyr verbs into SQL for database backends
+  "httpuv"      # Enables a smoother Google OAuth browser flow
+)
+
+missing_packages <- required_packages[!(required_packages %in% installed.packages()[, "Package"])]
+if (length(missing_packages) > 0) {
+  message("Installing missing packages: ", paste(missing_packages, collapse = ", "))
+  install.packages(missing_packages, repos = "https://cloud.r-project.org")
+}
+
+invisible(lapply(required_packages, library, character.only = TRUE))
+```
+
+---
+
+# Phase 1: The Cloud Extraction
+
+**Goal:** Pull exactly the data you need from BigQuery, flatten the nested GA4 schema
+in the cloud, and land a clean Parquet file on your local machine.
+
+| Step | Action |
+|:---|:---|
+| **Step 1** | Authenticate and Connect to BigQuery |
+| **Step 2** | Architect the Extraction — Flatten in the Cloud |
+| **Step 3** | Run the Query and Write to Parquet |
+
+---
+
+## Step 1: Authenticate and Connect
+
+GA4 exports raw event data to BigQuery in a **nested schema**. Each row represents a
+single event (e.g., `page_view`, `purchase`), and the `event_params` field is a
+**repeated record** — an array of key–value structs attached to that event.
+
+| BigQuery Field | Type | Example Value |
+|:---|:---|:---|
+| `event_date` | STRING | `"20240115"` |
+| `event_name` | STRING | `"purchase"` |
+| `user_pseudo_id` | STRING | `"1234567890."` |
+| `event_params` | ARRAY\<STRUCT\<key, value\>\> | `[{key:"ga_session_id", value:{int_value:98765}}, ...]` |
+| `device.category` | STRING | `"mobile"` |
+| `traffic_source.medium` | STRING | `"cpc"` |
+
+The nested `event_params` array is the most important structure to understand. Every
+parameter attached to an event lives here — session ID, page URL, transaction ID, and
+any custom parameters your team has defined.
+
+::: {.callout-important title="Your Turn: Authenticate"}
+1. In the `bq-auth` chunk below, replace `"your.email@gmail.com"` with your Google
+   account email and run it. A browser tab will open — follow the prompts to log in.
+2. On subsequent runs the cached token is reused automatically. No browser popup required.
+:::
+
+```{r}
+#| label: bq-auth
+
+# Opens a browser tab for Google OAuth on first run; caches credentials afterward.
+# Replace with your own Google account email.
+bigrquery::bq_auth(email = "your.email@gmail.com")
+```
+
+::: {.callout-note title="Two Concepts to Keep Straight"}
+- **Authentication** (`email =`): *Who are you?* — proves your Google identity to the API
+- **Billing** (`billing =`): *Who pays?* — which GCP project is charged for query compute costs
+
+These are separate settings and can point to different projects.
+:::
+
+::: {.callout-important title="Your Turn: Connect to BigQuery"}
+1. In the `bq-connect` chunk below, replace `"your-billing-project-id"` with your GCP
+   billing project ID, then run it.
+2. Run `DBI::dbListTables(con_bq)` and observe the output.
+
+**Checkpoint:** What tables do you see? A successful connection returns a list of
+`events_YYYYMMDD` tables — one per exported day. If you see these, your authentication
+and billing are configured correctly.
+:::
+
+```{r}
+#| label: bq-connect
+
+# ── Using your own GA4 property? Replace these values: ────────────────────────
+# con_bq <- DBI::dbConnect(
+#   bigrquery::bigquery(),
+#   project = "your-gcp-project",          # GCP project where your GA4 data lives
+#   dataset = "analytics_XXXXXXXXX",        # Your GA4 dataset ID
+#   billing = "your-billing-project"        # GCP project to charge for query costs
+# )
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Connect to the public GA4 ecommerce demo dataset (no private data required)
+con_bq <- DBI::dbConnect(
+  bigrquery::bigquery(),
+  project = "bigquery-public-data",
+  dataset = "ga4_obfuscated_sample_ecommerce",
+  billing = "your-billing-project-id"   # ← Replace with your GCP billing project ID
+)
+
+# Sanity check: list all tables in the connected dataset
+DBI::dbListTables(con_bq)
+```
+
+---
+
+## Step 2: Architect the Extraction — Cloud-Side Flattening
+
+Before writing our query, we need to address the central challenge of working with GA4
+data: the `event_params` array.
+
+The raw GA4 export stores `event_params` as a nested array
+(`ARRAY<STRUCT<key, value>>`). While BigQuery handles this natively, **flat tables are
+vastly superior for local R, Arrow, and DuckDB workflows.** The question is: *where*
+should the flattening happen — in the cloud, or locally?
+
+::: {.callout-tip title="The Golden Rule: Flatten in the Cloud"}
+The core architectural decision in this pipeline is to resolve the nested `event_params`
+array **inside the BigQuery SQL query**, before any data leaves the cloud.
+
+This means the Parquet file arrives on disk already flat — one column per parameter,
+one row per event — so R, Arrow, and DuckDB never have to deal with complex nested
+types. You also only pay BigQuery egress costs for the columns you actually need.
+
+The rest of this step explains *why* this is the right choice, by comparing the three
+available approaches.
+:::
+
+#### The Three Extraction Approaches
+
+| | Method | How it works | Problem |
+|:---|:---|:---|:---|
+| ❌ | **1. Cross Join UNNEST** | `FROM events, UNNEST(event_params) AS ep` | 1M events fans out to 10M+ rows; must `pivot_wider()` in RAM to recover |
+| ❌ | **2. Raw Nested Export** | `SELECT event_params FROM events_*` | Parquet file bloats with 30+ unused params; nested structs break `dplyr` in DuckDB |
+| ✅ | **3. Correlated Subqueries** | One scalar subquery per named column | Flat output — 1M in, 1M out, only the columns you specified leave the cloud |
+
+*Detailed step-by-step data-flow diagrams for all three approaches are in [Appendix A](#appendix-a-method-comparison-diagrams) at the end of this document.*
+
+#### Method 3 in Practice
+
+Write one scalar subquery per parameter you want to extract:
+
+```sql
+(SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') AS page_location
+```
+
+**Why this wins:**
+
+1. **Row preservation** — strictly maintains 1-row-per-event. Zero fan-out, zero local pivoting.
+2. **Highly selective** — only named columns leave the cloud, keeping Parquet small and egress costs low.
+3. **Columnar efficiency** — the flat result lets Arrow skip any column not requested on read.
+
+::: {.callout-warning title="Method 3 Requires an Explicit Parameter List"}
+With correlated subqueries, **every parameter you want must have its own subquery line
+in the SQL.** There is no shortcut to "grab everything."
+
+This is a feature, not a limitation — it forces intentionality and prevents the silent
+download of megabytes of unused fields. Treat your extraction query like a signed
+purchase order: nothing ships unless it is explicitly listed.
+:::
+
+---
+
+## Step 3: Extract to Parquet
+
+::: {.callout-important title="Your Turn: Run the Extraction Query"}
+1. Review the SQL in the `bq-query` chunk below. Notice how each correlated subquery
+   extracts exactly one `event_params` value as a named column — no fan-out, no pivoting.
+2. Run the chunk. BigQuery will execute the query and return a flat R data frame.
+3. Run the `write-parquet` chunk to save the data to disk.
+
+**Checkpoint:** How large is the resulting Parquet file printed in the console?
+:::
+
+GA4 event tables are named `events_YYYYMMDD` and partitioned by day. BigQuery exposes
+them through a wildcard table (`events_*`) filterable with `_TABLE_SUFFIX`.
+
+```{r}
+#| label: bq-query
+
+# ── Using your own GA4 property? Replace the table path and date range: ───────
+# bq_sql <- "
+#   SELECT
+#     PARSE_DATE('%Y%m%d', event_date)          AS event_date,
+#     event_name,
+#     user_pseudo_id,
+#
+#     (SELECT CAST(value.int_value AS STRING)
+#        FROM UNNEST(event_params)
+#       WHERE key = 'ga_session_id')            AS ga_session_id,
+#
+#     (SELECT value.string_value
+#        FROM UNNEST(event_params)
+#       WHERE key = 'page_location')            AS page_location,
+#
+#     (SELECT value.string_value
+#        FROM UNNEST(event_params)
+#       WHERE key = 'transaction_id')           AS transaction_id,
+#
+#     device.category                           AS device_category,
+#     geo.country                               AS country,
+#     traffic_source.source                     AS traffic_source,
+#     traffic_source.medium                     AS traffic_medium
+#
+#   FROM `your-project.analytics_XXXXXXXXX.events_*`
+#   WHERE _TABLE_SUFFIX BETWEEN '20260101' AND '20260402'
+#     AND event_name IN (
+#       'page_view', 'view_item', 'add_to_cart', 'begin_checkout', 'purchase'
+#     )
+# "
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Public GA4 demo dataset — runs as-is (no private data required)
+bq_sql <- "
+  SELECT
+    PARSE_DATE('%Y%m%d', event_date)          AS event_date,
+    event_name,
+    user_pseudo_id,
+
+    -- ga_session_id is stored as an integer; cast to STRING for safe joins
+    (SELECT CAST(value.int_value AS STRING)
+       FROM UNNEST(event_params)
+      WHERE key = 'ga_session_id')            AS ga_session_id,
+
+    (SELECT value.string_value
+       FROM UNNEST(event_params)
+      WHERE key = 'page_location')            AS page_location,
+
+    (SELECT value.string_value
+       FROM UNNEST(event_params)
+      WHERE key = 'transaction_id')           AS transaction_id,
+
+    device.category                           AS device_category,
+    geo.country                               AS country,
+    traffic_source.source                     AS traffic_source,
+    traffic_source.medium                     AS traffic_medium
+
+  FROM `bigquery-public-data.ga4_obfuscated_sample_ecommerce.events_*`
+  WHERE _TABLE_SUFFIX BETWEEN '20201101' AND '20210131'
+    AND event_name IN (
+      'page_view', 'view_item', 'add_to_cart', 'begin_checkout', 'purchase'
+    )
+"
+
+ga4_raw <- DBI::dbGetQuery(con_bq, bq_sql)
+cat(sprintf("Downloaded %d events from BigQuery.\n", nrow(ga4_raw)))
+```
+
+::: {.callout-note title="Extending the Query: Adding More Parameters"}
+To extract an additional `event_params` value, add one subquery line to the `SELECT`
+clause. The sub-field type determines which value accessor to use:
+
+```sql
+-- Revenue (decimal)
+(SELECT value.float_value FROM UNNEST(event_params) WHERE key = 'value') AS revenue
+
+-- Currency code (text)
+(SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'currency') AS currency
+```
+
+| Sub-field | Type | Use case |
+|:---|:---|:---|
+| `value.string_value` | Text | Page URL, currency code, item name |
+| `value.int_value` | Integer | Session ID, item quantity |
+| `value.float_value` | Decimal | Revenue, price |
+:::
+
+Now write `ga4_raw` to a local Parquet file. This is the bridge between Phase 1 (cloud)
+and Phase 2 (local) — once written, the Parquet file is the only artifact the rest of
+the pipeline needs.
+
+```{r}
+#| label: write-parquet
+
+dir.create("data/raw", recursive = TRUE, showWarnings = FALSE)
+
+arrow::write_parquet(ga4_raw, "data/raw/ga4_events.parquet")
+
+file_size_kb <- file.info("data/raw/ga4_events.parquet")$size / 1024
+cat(sprintf("Parquet file saved: %.1f KB\n", file_size_kb))
+cat("Path: data/raw/ga4_events.parquet\n")
+```
+
+::: {.callout-tip title="Why Parquet Instead of CSV?"}
+| Feature | CSV | Parquet |
+|:---|:---|:---|
+| Encoding | Uncompressed text | Columnar + compressed (Snappy/Zstd) |
+| Typical size ratio | 1× | ~0.1× (10× smaller) |
+| Read pattern | Full scan every time | Column pruning — skip what you don't need |
+| Partition support | Manual | Native (Hive-style directories) |
+| Tool compatibility | Universal | Arrow, DuckDB, Spark, BigQuery, Pandas |
+
+**For larger exports:** Use `arrow::write_dataset()` with `partitioning = "event_date"`
+to create one sub-folder per day. Arrow and DuckDB then skip entire date partitions when
+filtering — a major performance gain at scale.
+
+```r
+arrow::write_dataset(ga4_raw, "data/raw",
+                     partitioning = "event_date", format = "parquet")
+```
+:::
+
+---
+
+# Phase 2: The Local Engine
+
+**Goal:** Use Arrow + DuckDB to analyze the Parquet data locally, with no RAM limits
+and no cloud costs.
+
+| Step | Action |
+|:---|:---|
+| **Step 4** | Disconnect from BigQuery |
+| **Step 5** | Open the Parquet dataset with Arrow |
+| **Step 6** | Hand off to DuckDB |
+| **Step 7** | Aggregate to session level (lazy evaluation) |
+
+---
+
+## Step 4: Disconnect from the Cloud
+
+::: {.callout-important title="Your Turn: Cut the Cord"}
+Run the `close-bq` chunk to disconnect from BigQuery.
+
+This proves a key architectural point: **the rest of the analysis has zero cloud
+dependency.** You could be on a plane with no internet and still complete Steps 5–9.
+The cloud was only needed to run the SQL once and pull exactly the data you need.
+:::
+
+```{r}
+#| label: close-bq
+
+DBI::dbDisconnect(con_bq)
+message("BigQuery connection closed. All remaining work is local and free.")
+```
+
+---
+
+## Step 5: Open the Dataset with Arrow
+
+::: {.callout-note title="Key Concept: Lazy Evaluation"}
+**The most important performance concept in this pipeline.** Lazy evaluation means:
+build a query plan first, execute only when you force it.
+
+Every `filter()`, `group_by()`, and `summarise()` call you write adds SQL clauses to a
+query plan in memory — nothing touches the Parquet file until you call `collect()`. Your
+Parquet file might be 5 GB; none of it loads into RAM until the moment you need it.
+:::
+
+`arrow::open_dataset()` returns a **lazy reference** to the Parquet file(s) — it reads
+the file footer (schema + metadata) but loads **zero rows** into RAM.
+
+::: {.callout-important title="Your Turn: Open the Dataset"}
+1. Run the `open-arrow` chunk and look at the console output.
+
+**Checkpoint:** How many rows are currently loaded in RAM? (`open_dataset()` reads only
+the Parquet file headers — the printed schema comes from metadata, not from scanning
+any rows.)
+:::
+
+```{r}
+#| label: open-arrow
+
+# Point Arrow at the folder — it discovers all .parquet files automatically
+ga4_arrow <- arrow::open_dataset("data/raw", format = "parquet")
+
+# Schema is derived from Parquet file metadata (no row data scanned)
+print(ga4_arrow$schema)
+
+cat(sprintf(
+  "\nArrow is referencing %d Parquet file(s). Zero rows are in RAM.\n",
+  length(ga4_arrow$files)
+))
+```
+
+---
+
+## Step 6: Hand Off to DuckDB
+
+Arrow provides the data pathway; DuckDB provides the SQL execution engine. Connecting
+them gives you analytical SQL performance without loading data into R memory.
+
+::: {.callout-tip title="Mental Model: The R + Arrow + DuckDB Stack"}
+Think of this three-layer stack like a car:
+
+- **R + dplyr** is the steering wheel — you write familiar verbs
+- **Arrow** is the fuel line — Parquet data streams efficiently from disk
+- **DuckDB** is the engine — executes the SQL at near-native speed
+
+Your R session's RAM is not involved until you explicitly call `collect()`.
+:::
+
+::: {.callout-important title="Your Turn: Start the Engine"}
+1. Run the `connect-duckdb` chunk.
+2. Look at the printed class of the `ga4_duck` object.
+
+`tbl_lazy` is the key signal — R sees a dplyr-compatible object, but under the hood
+every verb appends SQL clauses to a query plan. Nothing executes until `collect()`.
+:::
+
+```{r}
+#| label: connect-duckdb
+
+con_duck <- DBI::dbConnect(duckdb::duckdb())
+
+# Register the Arrow dataset as a virtual table inside DuckDB.
+# No data is copied — DuckDB reads directly from Arrow's memory structures.
+ga4_duck <- arrow::to_duckdb(
+  ga4_arrow,
+  con        = con_duck,
+  table_name = "ga4_events"
+)
+
+# Confirm the object class — this is a lazy dbplyr table backed by DuckDB
+cat("Object class:", paste(class(ga4_duck), collapse = ", "), "\n")
+```
+
+`ga4_duck` behaves exactly like a local dplyr tibble. Any dplyr verbs you write against
+it are silently translated into DuckDB SQL and executed against the Parquet data on disk.
+
+---
+
+## Step 7: Session-Level Aggregation
+
+::: {.callout-note title="Aggregation vs. Flattening — What's Happening Here"}
+The `event_params` **flattening** already happened in BigQuery during Step 3. Our
+Parquet file is at the **event level** — one flat row per event, one column per
+parameter.
+
+This step does something architecturally different: it **aggregates** from event level
+to **session level**, collapsing all individual events within each `ga_session_id` into
+a single summary row.
+
+| Dimension | Before (event level) | After (session level) |
+|:---|:---|:---|
+| Granularity | 1 row per event | 1 row per session |
+| Content | Raw event log | Aggregated behavioral metrics |
+| Suitable for modeling? | No | Yes |
+
+This is the last transformation before the data is ready for `glm()`.
+:::
+
+::: {.callout-important title="Your Turn: Build the Query Plan"}
+1. Review the dplyr code in the `session-aggregation` chunk — notice how events are
+   rolled up into a single row per session using `group_by()` and `summarise()`.
+2. Run the chunk and inspect the output.
+
+**Checkpoint:** Did the aggregation actually run yet? The `show_query()` output prints
+the SQL DuckDB *will* execute — it proves R has built a plan, not run it.
+:::
+
+```{r}
+#| label: session-aggregation
+
+# Build the session-level table — this is a LAZY query (no execution yet)
+session_data_lazy <- ga4_duck |>
+  group_by(
+    ga_session_id,
+    user_pseudo_id,
+    device_category,
+    country,
+    traffic_source,
+    traffic_medium
+  ) |>
+  summarise(
+    # ── Volume metrics ────────────────────────────────────────────────────────
+    session_event_count = n(),
+    page_view_count     = sum(if_else(event_name == "page_view", 1L, 0L), na.rm = TRUE),
+    product_view_count  = sum(if_else(event_name == "view_item", 1L, 0L), na.rm = TRUE),
+
+    # ── Funnel stage flags (1 = reached this stage; 0 = did not) ─────────────
+    # max() over 0/1 integers: returns 1 if *any* event in the session matched
+    add_to_cart_flag    = max(if_else(event_name == "add_to_cart",    1L, 0L), na.rm = TRUE),
+    reached_checkout    = max(if_else(event_name == "begin_checkout", 1L, 0L), na.rm = TRUE),
+
+    # ── Outcome variable ──────────────────────────────────────────────────────
+    # 1 if the session contained a purchase event, 0 otherwise
+    purchase_flag       = max(if_else(event_name == "purchase",       1L, 0L), na.rm = TRUE),
+
+    .groups = "drop"
+  )
+
+# show_query() reveals the SQL DuckDB will execute — without running it yet
+cat("--- SQL that DuckDB will execute ---\n")
+show_query(session_data_lazy)
+```
+
+The query exists only as an unexecuted plan. You can build, inspect, and iterate on
+complex transformations before paying the computational cost.
+
+---
+
+# Phase 3: Modeling
+
+**Goal:** Build a compact modeling dataset and run a logistic regression to understand
+what predicts a purchase.
+
+| Step | Action |
+|:---|:---|
+| **Step 8** | Collect the aggregated data into R memory |
+| **Step 9** | Run and interpret a logistic regression |
+
+---
+
+## Step 8: Build the Modeling Dataset
+
+::: {.callout-tip title="The collect() Decision Rule"}
+Call `collect()` when — and only when — the data is:
+
+1. **Small** — filtered and aggregated down to a purpose-built size
+2. **Final** — no further SQL-level transformations are needed
+3. **Needed** — a downstream function (like `glm()`) requires a real R data frame
+
+Calling `collect()` prematurely on a large dataset defeats the entire Arrow + DuckDB
+pipeline.
+:::
+
+::: {.callout-important title="Your Turn: Collect and Explore"}
+1. Run the `collect-modeling-data` chunk.
+2. Run the `purchase-rate-by-segment` chunk.
+
+**Checkpoint:** How many rows are now in memory? What is the overall purchase rate?
+Which device category has the highest conversion rate?
+
+After `collect()`, `modeling_data` is a standard R `data.frame` — DuckDB is no longer
+involved. The heavy aggregation work happened in DuckDB on disk; only the compact
+result transferred to memory.
+:::
+
+```{r}
+#| label: collect-modeling-data
+
+modeling_data <- session_data_lazy |>
+  select(
+    purchase_flag,          # Outcome: did this session result in a purchase?
+    session_event_count,    # Predictor: overall engagement depth
+    product_view_count,     # Predictor: product interest
+    add_to_cart_flag,       # Predictor: expressed purchase intent
+    reached_checkout,       # Predictor: strong purchase intent
+    device_category,        # Segment: device type
+    traffic_medium          # Segment: how the user arrived
+  ) |>
+  collect() |>             # ← Data lands in RAM here for the first time
+  mutate(
+    purchase_flag   = as.integer(purchase_flag),   # Ensure binary integer (0/1)
+    device_category = as.factor(device_category),  # Factor for regression contrasts
+    traffic_medium  = as.factor(traffic_medium)    # Factor for regression contrasts
+  )
+
+cat(sprintf(
+  "Modeling dataset: %d sessions, %d columns.\n",
+  nrow(modeling_data), ncol(modeling_data)
+))
+cat(sprintf(
+  "Overall purchase rate: %.1f%% (%d converting sessions)\n",
+  mean(modeling_data$purchase_flag) * 100,
+  sum(modeling_data$purchase_flag)
+))
+
+dplyr::glimpse(modeling_data)
+```
+
+```{r}
+#| label: purchase-rate-by-segment
+
+# Quick cross-tab: purchase rate by device category
+modeling_data |>
+  group_by(device_category) |>
+  summarise(
+    sessions      = n(),
+    purchases     = sum(purchase_flag),
+    purchase_rate = round(mean(purchase_flag) * 100, 1)
+  ) |>
+  arrange(desc(purchase_rate))
+```
+
+---
+
+## Step 9: Run a Logistic Regression
+
+Logistic regression is appropriate here because our outcome (`purchase_flag`) is binary:
+a session either converted (1) or did not (0). The model estimates how much each
+predictor shifts the **log-odds** of conversion.
+
+`glm()` with `family = binomial(link = "logit")` is the standard base-R function for
+logistic regression. It requires no additional packages and is well-suited to datasets
+of this size.
+
+::: {.callout-important title="Your Turn: Run the Model"}
+1. Run the `logistic-regression` chunk and review the summary output.
+2. Run the `odds-ratios` chunk.
+
+**Discuss with your neighbor:** Which behavior most strongly predicts a purchase?
+
+| Column | What it tells you |
+|:---|:---|
+| `Estimate` | Log-odds coefficient — use `exp()` to get the odds ratio |
+| `Std. Error` | Uncertainty in the estimate |
+| `z value` | Estimate ÷ Std. Error — like a t-statistic |
+| `Pr(>|z|)` | p-value — is this predictor statistically meaningful? |
+:::
+
+```{r}
+#| label: logistic-regression
+
+purchase_model <- glm(
+  purchase_flag ~
+    # Behavioral signals (what did the user do in this session?)
+    session_event_count +
+    product_view_count  +
+    add_to_cart_flag    +
+    reached_checkout    +
+    # Segmentation variables (who is the user and how did they arrive?)
+    device_category     +
+    traffic_medium,
+  data   = modeling_data,
+  family = binomial(link = "logit")
+)
+
+summary(purchase_model)
+```
+
+The raw coefficients are on the **log-odds** scale. Exponentiate them to get **odds
+ratios**, which are far easier to explain in a business context.
+
+```{r}
+#| label: odds-ratios
+
+odds_ratios <- exp(coef(purchase_model))
+ci          <- exp(confint.default(purchase_model))  # Wald CIs (fast, no profiling)
+
+results <- data.frame(
+  Predictor = names(odds_ratios),
+  OddsRatio = round(odds_ratios, 3),
+  CI_Lower  = round(ci[, 1], 3),
+  CI_Upper  = round(ci[, 2], 3),
+  row.names = NULL
+)
+
+print(results, row.names = FALSE)
+```
+
+::: {.callout-note title="Interpreting Odds Ratios"}
+| Odds Ratio | Business Interpretation |
+|:---|:---|
+| **OR > 1** | Predictor *increases* the odds of purchase |
+| **OR < 1** | Predictor *decreases* the odds of purchase |
+| **OR ≈ 1** | Predictor has little effect on purchase odds |
+| **CI includes 1** | Effect is not statistically distinguishable from zero |
+
+**Example:** If `add_to_cart_flag` has OR ≈ 6, sessions that included an add-to-cart
+event had roughly 6× higher odds of converting than sessions that did not — holding all
+other variables constant. That is a number a marketing director can act on.
+:::
+
+---
+
+# Step 10: Best Practices & Clean Up
+
+## Close Your Connections
+
+Always release database connections when you're finished to free file locks and memory.
+
+::: {.callout-important title="Your Turn: Clean Up"}
+Run the `close-duckdb` chunk.
+:::
+
+```{r}
+#| label: close-duckdb
+
+DBI::dbDisconnect(con_duck, shutdown = TRUE)
+message("DuckDB connection closed cleanly.")
+```
+
+## Recommended File Organization
+
+Keep the three pipeline stages in separate directories so raw data is never accidentally
+overwritten and each stage can be re-run independently.
+
+```
+project/
+├── data/
+│   ├── raw/                          ← Parquet files from BigQuery (read-only)
+│   │   └── ga4_events.parquet
+│   ├── intermediate/                 ← Computed datasets (re-generatable)
+│   │   └── session_level.parquet
+│   └── analytical/                   ← Final modeling tables
+│       └── modeling_data.parquet
+├── scripts/
+│   ├── 01_extract_bigquery.R         ← Requires GCP credentials; run once
+│   ├── 02_local_pipeline.R           ← Arrow + DuckDB wrangling; credential-free
+│   └── 03_model.R                    ← Statistical modeling
+└── reports/
+    └── workshop_participant_handout.qmd   ← This file
+```
+
+## Caching Intermediate Results
+
+If the session-level aggregation is expensive to recompute (e.g., over a full year of
+GA4 data), save the result as a Parquet file after the first run.
+
+```{r}
+#| label: save-intermediate
+#| eval: false
+
+# Run once — comment out after the file exists
+dir.create("data/intermediate", recursive = TRUE, showWarnings = FALSE)
+
+arrow::write_parquet(
+  dplyr::collect(session_data_lazy),
+  "data/intermediate/session_level.parquet"
+)
+
+# On subsequent runs, load directly from the cached file:
+# session_data <- arrow::read_parquet("data/intermediate/session_level.parquet")
+```
+
+---
+
+## End-to-End Recap
+
+| Step | Tool | What Happened |
+|:---|:---|:---|
+| 1 | `bigrquery` + `DBI` | Authenticated via OAuth, connected to BigQuery |
+| 2 | SQL | Designed cloud-side flattening with correlated subqueries |
+| 3 | `dbGetQuery` + `arrow` | Queried BigQuery, wrote flat Parquet to disk |
+| 4 | `DBI::dbDisconnect` | Cut the cloud cord — local-only from here |
+| 5 | `arrow::open_dataset` | Opened Parquet folder without loading into RAM |
+| 6 | `duckdb` + `dplyr::tbl` | Registered Arrow as a DuckDB virtual table |
+| 7 | `dplyr` + `show_query` | Aggregated lazily to session level, inspected the SQL |
+| 8 | `collect()` | Brought only the small modeling dataset into memory |
+| 9 | `glm()` | Ran logistic regression, interpreted coefficients as odds ratios |
+| 10 | File structure | Organized for reproducible, shareable analysis |
+
+**The pipeline recap:**
+
+```
+BigQuery (cloud)
+│  Raw GA4 events — nested event_params — partitioned by day
+│
+│  Method 3 SQL: correlated subqueries   ← flatten event_params IN the cloud
+│  bigrquery::dbGetQuery()               ← one-time targeted extract
+▼
+Parquet file(s) on local disk
+│  Flat, compressed, columnar — ~10× smaller than CSV
+│
+│  arrow::open_dataset()    ← zero RAM — reads metadata only
+▼
+Arrow Dataset reference
+│  Column schema available; no rows loaded
+│
+│  arrow::to_duckdb()       ← zero-copy handoff to SQL engine
+▼
+DuckDB virtual table
+│  Analytical SQL engine reads directly from Arrow/Parquet
+│
+│  dplyr + dbplyr           ← lazy evaluation; SQL generated, not run
+▼
+Session-level aggregation   ← event rows collapsed to session rows
+│  (still an unexecuted plan)
+│
+│  collect()                ← execution triggered; small result lands in RAM
+▼
+R data frame → glm()        ← logistic regression on a model-ready table
+```
+
+This pattern scales from thousands to hundreds of millions of GA4 events. When the data
+grows, only the BigQuery extraction step changes — the Arrow, DuckDB, and modeling code
+remains identical.
+
+---
+
+## Key Packages Reference
+
+| Package | Role |
+|:---|:---|
+| `bigrquery` + `DBI` | BigQuery authentication and connection |
+| `arrow` | Parquet I/O and columnar in-memory format |
+| `duckdb` | Embedded analytical SQL engine |
+| `dplyr` + `dbplyr` | dplyr verbs translated to SQL for database backends |
+| `httpuv` | Smoother Google OAuth browser flow |
+
+---
+
+# Appendix A: Method Comparison Diagrams {#appendix-a-method-comparison-diagrams}
+
+The diagrams below trace each of the three GA4 extraction approaches step-by-step, from
+raw BigQuery data to a usable R data frame. They are reference material — you do not
+need to read them during the workshop.
+
+## Method 1 — Cross Join UNNEST ❌ {.unnumbered}
+
+**The fan-out approach.** Every parameter becomes its own row before data leaves the cloud,
+exploding row counts 10×. Requires an expensive local pivot to undo.
+
+```{=html}
+<style>
+/* ═══════════════════════════════════════════════════════════════════
+   GA4 Extraction Method Diagrams — Shared Styles
+   ═══════════════════════════════════════════════════════════════════ */
+.ga4d {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  border-radius: 14px;
+  overflow: hidden;
+  margin: 20px 0 6px;
+  box-shadow: 0 4px 28px rgba(0,0,0,.18), 0 1px 6px rgba(0,0,0,.1);
+}
+.ga4d-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 22px;
+  font-weight: 700;
+  font-size: .97em;
+}
+.ga4d-badge {
+  display: inline-block;
+  padding: 2px 11px;
+  border-radius: 20px;
+  font-size: .7em;
+  font-weight: 900;
+  letter-spacing: .8px;
+  text-transform: uppercase;
+}
+.ga4d-body {
+  background: #12151e;
+  padding: 24px 22px 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0;
+}
+.ga4d-stage {
+  width: 100%;
+  max-width: 620px;
+  background: #1b1e2e;
+  border: 1px solid #2a2f4a;
+  border-radius: 11px;
+  padding: 13px 16px;
+  display: grid;
+  grid-template-columns: 46px 1fr auto;
+  gap: 12px;
+  align-items: start;
+  box-sizing: border-box;
+}
+.ga4d-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.35em;
+  flex-shrink: 0;
+  background: #1e2235;
+}
+.ga4d-info { min-width: 0; }
+.ga4d-loc {
+  font-size: .7em;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: .55px;
+  color: #5e6388;
+  margin-bottom: 1px;
+}
+.ga4d-name {
+  font-size: .97em;
+  font-weight: 700;
+  color: #d8dcf0;
+  margin-bottom: 3px;
+}
+.ga4d-desc {
+  font-size: .79em;
+  color: #7b80a0;
+  line-height: 1.4;
+}
+.ga4d-code {
+  font-family: 'SF Mono', 'Fira Code', monospace;
+  font-size: .7em;
+  color: #9099bc;
+  background: #12151e;
+  border-radius: 5px;
+  padding: 5px 9px;
+  margin-top: 7px;
+  border: 1px solid #222640;
+  line-height: 1.6;
+  white-space: pre;
+  overflow-x: auto;
+}
+.ga4d-metric {
+  text-align: right;
+  flex-shrink: 0;
+  padding-top: 1px;
+}
+.ga4d-mval {
+  font-size: 1.15em;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.ga4d-mlbl {
+  font-size: .63em;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .4px;
+  color: #5e6388;
+  margin-top: 2px;
+}
+.ga4d-bar {
+  width: 100%;
+  max-width: 620px;
+  height: 3px;
+  background: #252a42;
+  margin: 0;
+  overflow: hidden;
+}
+.ga4d-bar-fill { height: 100%; }
+
+/* Animated connector */
+.ga4d-conn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 3px 0;
+  width: 100%;
+  max-width: 620px;
+}
+.ga4d-conn-pipe {
+  width: 2px;
+  height: 34px;
+  position: relative;
+  overflow: visible;
+}
+.ga4d-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  position: absolute;
+  left: -2.5px;
+  opacity: 0;
+  animation: ga4dflow 1.5s ease-in-out infinite;
+}
+.ga4d-dot:nth-child(2) { animation-delay: .5s; }
+.ga4d-dot:nth-child(3) { animation-delay: 1s; }
+@keyframes ga4dflow {
+  0%   { top: -4px; opacity: 0; }
+  10%  { opacity: 1; }
+  90%  { opacity: 1; }
+  100% { top: 34px; opacity: 0; }
+}
+.ga4d-conn-arrow { font-size: .85em; margin-top: -4px; line-height: 1; }
+.ga4d-conn-label {
+  font-size: .68em;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: .5px;
+  padding: 3px 12px;
+  border-radius: 20px;
+  background: #1b1e2e;
+  margin-top: 5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 96%;
+}
+
+/* Stage variants */
+.ga4d-stage.danger {
+  border-color: #5c1a1a;
+  background: #180c0c;
+  animation: ga4dpulse-r 2.5s ease-in-out infinite;
+}
+@keyframes ga4dpulse-r {
+  0%,100% { box-shadow: 0 0 0 0 rgba(239,68,68,0); }
+  50%     { box-shadow: 0 0 0 7px rgba(239,68,68,.1); }
+}
+.ga4d-stage.warn { border-color: #5c3a00; background: #1a1200; }
+.ga4d-stage.ok   { border-color: #1a5030; background: #0c1e12; }
+.ga4d-stage.great {
+  border-color: #1e7040;
+  background: #091a0f;
+  animation: ga4dpulse-g 3s ease-in-out infinite;
+}
+@keyframes ga4dpulse-g {
+  0%,100% { box-shadow: 0 0 0 0 rgba(52,211,153,0); }
+  50%     { box-shadow: 0 0 10px rgba(52,211,153,.12); }
+}
+
+/* Method 1 — red */
+.ga4-m1 .ga4d-head        { background: #200909; color: #fca5a5; }
+.ga4-m1 .ga4d-badge       { background: #dc2626; color: #fff; }
+.ga4-m1 .ga4d-conn-pipe   { background: linear-gradient(to bottom, transparent, #dc2626, transparent); }
+.ga4-m1 .ga4d-dot         { background: #ef4444; }
+.ga4-m1 .ga4d-conn-arrow  { color: #ef4444; }
+.ga4-m1 .ga4d-conn-label  { color: #f87171; border: 1px solid #3d1111; }
+.ga4-m1 .ga4d-mval        { color: #f87171; }
+.ga4-m1 .ga4d-bar-fill    { background: linear-gradient(90deg, #dc2626, #ef4444); }
+
+/* Method 2 — amber */
+.ga4-m2 .ga4d-head        { background: #1a1000; color: #fcd34d; }
+.ga4-m2 .ga4d-badge       { background: #d97706; color: #fff; }
+.ga4-m2 .ga4d-conn-pipe   { background: linear-gradient(to bottom, transparent, #d97706, transparent); }
+.ga4-m2 .ga4d-dot         { background: #f59e0b; }
+.ga4-m2 .ga4d-conn-arrow  { color: #f59e0b; }
+.ga4-m2 .ga4d-conn-label  { color: #fbbf24; border: 1px solid #3d2600; }
+.ga4-m2 .ga4d-mval        { color: #fbbf24; }
+.ga4-m2 .ga4d-bar-fill    { background: linear-gradient(90deg, #d97706, #fbbf24); }
+
+/* Method 3 — green */
+.ga4-m3 .ga4d-head        { background: #061509; color: #6ee7b7; }
+.ga4-m3 .ga4d-badge       { background: #16a34a; color: #fff; }
+.ga4-m3 .ga4d-conn-pipe   { background: linear-gradient(to bottom, transparent, #10b981, transparent); }
+.ga4-m3 .ga4d-dot         { background: #10b981; }
+.ga4-m3 .ga4d-conn-arrow  { color: #10b981; }
+.ga4-m3 .ga4d-conn-label  { color: #34d399; border: 1px solid #0d3320; }
+.ga4-m3 .ga4d-mval        { color: #34d399; }
+.ga4-m3 .ga4d-bar-fill    { background: linear-gradient(90deg, #059669, #34d399); }
+</style>
+
+<div class="ga4d ga4-m1">
+  <div class="ga4d-head">
+    <span class="ga4d-badge">Avoid</span>
+    Method 1 — Data Flow: Cross Join Fan-Out
+  </div>
+  <div class="ga4d-body">
+
+    <div class="ga4d-stage">
+      <div class="ga4d-icon">☁️</div>
+      <div class="ga4d-info">
+        <div class="ga4d-loc">Cloud · BigQuery</div>
+        <div class="ga4d-name">GA4 Events Table</div>
+        <div class="ga4d-desc">Nested schema — event_params stored as ARRAY&lt;STRUCT&lt;key, value&gt;&gt;</div>
+        <div class="ga4d-code">event_name  |  event_params
+page_view   |  [{key:"page_location",  value:{string_value:"https://..."}},
+               {key:"ga_session_id", value:{int_value: 12345}},
+               {key:"page_title",    value:{string_value:"Home"}},
+               ... 7 more params per event ...]</div>
+      </div>
+      <div class="ga4d-metric">
+        <div class="ga4d-mval">1 M</div>
+        <div class="ga4d-mlbl">event rows</div>
+      </div>
+    </div>
+    <div class="ga4d-bar"><div class="ga4d-bar-fill" style="width:10%"></div></div>
+
+    <div class="ga4d-conn">
+      <div class="ga4d-conn-pipe">
+        <div class="ga4d-dot"></div><div class="ga4d-dot"></div><div class="ga4d-dot"></div>
+      </div>
+      <div class="ga4d-conn-arrow">▼</div>
+      <div class="ga4d-conn-label">CROSS JOIN UNNEST(event_params) AS ep — every param becomes a row</div>
+    </div>
+
+    <div class="ga4d-stage danger">
+      <div class="ga4d-icon">💥</div>
+      <div class="ga4d-info">
+        <div class="ga4d-loc">Cloud · BigQuery Result Set</div>
+        <div class="ga4d-name">Row Explosion — 1 event becomes 10 rows</div>
+        <div class="ga4d-desc">Every parameter is its own row. 10 params per event = 10× row explosion across the entire table.</div>
+        <div class="ga4d-code">event_name  |  key              |  value
+page_view   |  page_location    |  https://store/product
+page_view   |  ga_session_id    |  12345
+page_view   |  page_title       |  Product Page
+page_view   |  ignore_referrer  |  true
+page_view   |  engaged_session  |  1
+            |  ... 5 more rows for this ONE event ...</div>
+      </div>
+      <div class="ga4d-metric">
+        <div class="ga4d-mval">10 M</div>
+        <div class="ga4d-mlbl">rows after<br>fan-out!</div>
+      </div>
+    </div>
+    <div class="ga4d-bar"><div class="ga4d-bar-fill" style="width:100%"></div></div>
+
+    <div class="ga4d-conn">
+      <div class="ga4d-conn-pipe">
+        <div class="ga4d-dot"></div><div class="ga4d-dot"></div><div class="ga4d-dot"></div>
+      </div>
+      <div class="ga4d-conn-arrow">▼</div>
+      <div class="ga4d-conn-label">Full transfer to local — 10× egress cost vs. Method 3</div>
+    </div>
+
+    <div class="ga4d-stage danger">
+      <div class="ga4d-icon">🔥</div>
+      <div class="ga4d-info">
+        <div class="ga4d-loc">Local · R Session Memory (RAM)</div>
+        <div class="ga4d-name">10 million rows land in RAM</div>
+        <div class="ga4d-desc">The entire fanned-out table must be held in memory. pivot_wider() cannot begin until all 10M rows are loaded.</div>
+      </div>
+      <div class="ga4d-metric">
+        <div class="ga4d-mval">~6 GB</div>
+        <div class="ga4d-mlbl">RAM<br>consumed</div>
+      </div>
+    </div>
+    <div class="ga4d-bar"><div class="ga4d-bar-fill" style="width:100%"></div></div>
+
+    <div class="ga4d-conn">
+      <div class="ga4d-conn-pipe">
+        <div class="ga4d-dot"></div><div class="ga4d-dot"></div><div class="ga4d-dot"></div>
+      </div>
+      <div class="ga4d-conn-arrow">▼</div>
+      <div class="ga4d-conn-label">tidyr::pivot_wider() — peak RAM ≈ 2× during reshape</div>
+    </div>
+
+    <div class="ga4d-stage">
+      <div class="ga4d-icon">😮‍💨</div>
+      <div class="ga4d-info">
+        <div class="ga4d-loc">Local · R data frame (if no out-of-memory crash)</div>
+        <div class="ga4d-name">Back to 1M rows — same count as the source</div>
+        <div class="ga4d-desc">All that compute, egress cost, and RAM pressure to undo the fan-out. Fragile and expensive.</div>
+      </div>
+      <div class="ga4d-metric">
+        <div class="ga4d-mval">1 M</div>
+        <div class="ga4d-mlbl">rows<br>(finally)</div>
+      </div>
+    </div>
+    <div class="ga4d-bar"><div class="ga4d-bar-fill" style="width:10%"></div></div>
+
+  </div>
+</div>
+```
+
+## Method 2 — Raw Nested Export ❌ {.unnumbered}
+
+**The bloated export.** Ships all nested params to disk, then requires manual SQL to
+unpack them locally — effectively Method 1, but delayed and more expensive.
+
+```{=html}
+<div class="ga4d ga4-m2">
+  <div class="ga4d-head">
+    <span class="ga4d-badge">Avoid</span>
+    Method 2 — Data Flow: Raw Nested Array Export
+  </div>
+  <div class="ga4d-body">
+
+    <div class="ga4d-stage">
+      <div class="ga4d-icon">☁️</div>
+      <div class="ga4d-info">
+        <div class="ga4d-loc">Cloud · BigQuery</div>
+        <div class="ga4d-name">GA4 Events Table</div>
+        <div class="ga4d-desc">Full event_params array selected — every parameter, zero filtering</div>
+      </div>
+      <div class="ga4d-metric">
+        <div class="ga4d-mval">1 M</div>
+        <div class="ga4d-mlbl">event rows</div>
+      </div>
+    </div>
+    <div class="ga4d-bar"><div class="ga4d-bar-fill" style="width:10%"></div></div>
+
+    <div class="ga4d-conn">
+      <div class="ga4d-conn-pipe">
+        <div class="ga4d-dot"></div><div class="ga4d-dot"></div><div class="ga4d-dot"></div>
+      </div>
+      <div class="ga4d-conn-arrow">▼</div>
+      <div class="ga4d-conn-label">SELECT event_name, event_params FROM events_* — grab everything</div>
+    </div>
+
+    <div class="ga4d-stage warn">
+      <div class="ga4d-icon">🗜️</div>
+      <div class="ga4d-info">
+        <div class="ga4d-loc">Local · Parquet File</div>
+        <div class="ga4d-name">Nested Parquet — bloated with unused params</div>
+        <div class="ga4d-desc">page_title, ignore_referrer, engaged_session, custom_param_1 … 30+ params bundled in, most never queried.</div>
+        <div class="ga4d-code">event_name  |  event_params
+page_view   |  ARRAY[
+               STRUCT{key:"page_location",   value:{string_value:"https://..."}},
+               STRUCT{key:"page_title",      value:{string_value:"Home"}},
+               STRUCT{key:"ignore_referrer", value:{string_value:"true"}},
+               STRUCT{key:"ga_session_id",   value:{int_value: 12345}},
+               STRUCT{key:"engaged_session", value:{int_value: 1}},
+               ... 25+ more structs you will never query ...]</div>
+      </div>
+      <div class="ga4d-metric">
+        <div class="ga4d-mval">~5×</div>
+        <div class="ga4d-mlbl">larger<br>than needed</div>
+      </div>
+    </div>
+    <div class="ga4d-bar"><div class="ga4d-bar-fill" style="width:55%"></div></div>
+
+    <div class="ga4d-conn">
+      <div class="ga4d-conn-pipe">
+        <div class="ga4d-dot"></div><div class="ga4d-dot"></div><div class="ga4d-dot"></div>
+      </div>
+      <div class="ga4d-conn-arrow">▼</div>
+      <div class="ga4d-conn-label">arrow::open_dataset() — complex nested schema handed to R</div>
+    </div>
+
+    <div class="ga4d-stage warn">
+      <div class="ga4d-icon">🔀</div>
+      <div class="ga4d-info">
+        <div class="ga4d-loc">Local · DuckDB via dbplyr</div>
+        <div class="ga4d-name">Nested struct types — clean dplyr breaks down</div>
+        <div class="ga4d-desc">Standard dplyr verbs don't map to nested array access. You must drop to raw SQL to extract any param.</div>
+        <div class="ga4d-code">-- Manual SQL required (dbplyr cannot generate this):
+SELECT event_name,
+  ep.value.string_value AS page_location
+FROM ga4_events
+CROSS JOIN UNNEST(event_params) AS ep
+WHERE ep.key = 'page_location'
+-- ...which is just Method 1 again, but locally</div>
+      </div>
+      <div class="ga4d-metric">
+        <div class="ga4d-mval">⚠️</div>
+        <div class="ga4d-mlbl">raw SQL<br>required</div>
+      </div>
+    </div>
+    <div class="ga4d-bar"><div class="ga4d-bar-fill" style="width:55%"></div></div>
+
+    <div class="ga4d-conn">
+      <div class="ga4d-conn-pipe">
+        <div class="ga4d-dot"></div><div class="ga4d-dot"></div><div class="ga4d-dot"></div>
+      </div>
+      <div class="ga4d-conn-arrow">▼</div>
+      <div class="ga4d-conn-label">Manual unnesting locally — the fan-out problem reappears</div>
+    </div>
+
+    <div class="ga4d-stage">
+      <div class="ga4d-icon">😕</div>
+      <div class="ga4d-info">
+        <div class="ga4d-loc">Local · R data frame</div>
+        <div class="ga4d-name">Eventually flat — but the pipeline is fragile</div>
+        <div class="ga4d-desc">Bloated Parquet on disk, complex SQL in code, broken dplyr workflow. You paid egress for data you immediately discard.</div>
+      </div>
+      <div class="ga4d-metric">
+        <div class="ga4d-mval">1 M</div>
+        <div class="ga4d-mlbl">rows<br>final</div>
+      </div>
+    </div>
+    <div class="ga4d-bar"><div class="ga4d-bar-fill" style="width:10%"></div></div>
+
+  </div>
+</div>
+```
+
+## Method 3 — Correlated Subqueries ✅ {.unnumbered}
+
+**The correct approach.** Flattens the schema in BigQuery before any data leaves the
+cloud. Each named parameter arrives as a typed column. No fan-out, no pivoting.
+
+```{=html}
+<div class="ga4d ga4-m3">
+  <div class="ga4d-head">
+    <span class="ga4d-badge">Our Choice ✓</span>
+    Method 3 — Data Flow: Correlated Subqueries
+  </div>
+  <div class="ga4d-body">
+
+    <div class="ga4d-stage">
+      <div class="ga4d-icon">☁️</div>
+      <div class="ga4d-info">
+        <div class="ga4d-loc">Cloud · BigQuery</div>
+        <div class="ga4d-name">GA4 Events Table</div>
+        <div class="ga4d-desc">Nested schema — we flatten it here, in the cloud, before a single byte crosses the wire</div>
+      </div>
+      <div class="ga4d-metric">
+        <div class="ga4d-mval">1 M</div>
+        <div class="ga4d-mlbl">event rows</div>
+      </div>
+    </div>
+    <div class="ga4d-bar"><div class="ga4d-bar-fill" style="width:10%"></div></div>
+
+    <div class="ga4d-conn">
+      <div class="ga4d-conn-pipe">
+        <div class="ga4d-dot"></div><div class="ga4d-dot"></div><div class="ga4d-dot"></div>
+      </div>
+      <div class="ga4d-conn-arrow">▼</div>
+      <div class="ga4d-conn-label">One correlated scalar subquery per desired column — explicit, selective</div>
+    </div>
+
+    <div class="ga4d-stage ok">
+      <div class="ga4d-icon">📐</div>
+      <div class="ga4d-info">
+        <div class="ga4d-loc">Cloud · BigQuery Result — Already Flat</div>
+        <div class="ga4d-name">1 row per event · 1 typed column per param named</div>
+        <div class="ga4d-desc">3 targeted extractions. Zero fan-out. Only the columns you explicitly listed leave the cloud.</div>
+        <div class="ga4d-code">event_name  |  ga_session_id  |  page_location        |  transaction_id
+page_view   |  12345          |  https://store/...    |  NULL
+purchase    |  12345          |  NULL                 |  TXN-00999
+view_item   |  67890          |  https://store/shoes  |  NULL</div>
+      </div>
+      <div class="ga4d-metric">
+        <div class="ga4d-mval">1 M</div>
+        <div class="ga4d-mlbl">rows · flat<br>3 cols</div>
+      </div>
+    </div>
+    <div class="ga4d-bar"><div class="ga4d-bar-fill" style="width:10%"></div></div>
+
+    <div class="ga4d-conn">
+      <div class="ga4d-conn-pipe">
+        <div class="ga4d-dot"></div><div class="ga4d-dot"></div><div class="ga4d-dot"></div>
+      </div>
+      <div class="ga4d-conn-arrow">▼</div>
+      <div class="ga4d-conn-label">bigrquery::dbGetQuery() → arrow::write_parquet()</div>
+    </div>
+
+    <div class="ga4d-stage ok">
+      <div class="ga4d-icon">📦</div>
+      <div class="ga4d-info">
+        <div class="ga4d-loc">Local · Parquet File on Disk</div>
+        <div class="ga4d-name">Flat, typed, compressed — arrives ready to use</div>
+        <div class="ga4d-desc">No nested types anywhere. Columnar layout means Arrow can skip any column not requested on read.</div>
+      </div>
+      <div class="ga4d-metric">
+        <div class="ga4d-mval">~10×</div>
+        <div class="ga4d-mlbl">smaller<br>than CSV</div>
+      </div>
+    </div>
+    <div class="ga4d-bar"><div class="ga4d-bar-fill" style="width:10%"></div></div>
+
+    <div class="ga4d-conn">
+      <div class="ga4d-conn-pipe">
+        <div class="ga4d-dot"></div><div class="ga4d-dot"></div><div class="ga4d-dot"></div>
+      </div>
+      <div class="ga4d-conn-arrow">▼</div>
+      <div class="ga4d-conn-label">arrow::open_dataset() — reads file footer only (zero rows in RAM)</div>
+    </div>
+
+    <div class="ga4d-stage ok">
+      <div class="ga4d-icon">🏹</div>
+      <div class="ga4d-info">
+        <div class="ga4d-loc">Local · Arrow Dataset (lazy reference)</div>
+        <div class="ga4d-name">Schema available · zero rows loaded into memory</div>
+        <div class="ga4d-desc">Arrow reads the Parquet footer metadata only. Column pruning: request 2 of 10 columns, only those 2 are read from disk.</div>
+      </div>
+      <div class="ga4d-metric">
+        <div class="ga4d-mval">0 B</div>
+        <div class="ga4d-mlbl">RAM<br>used</div>
+      </div>
+    </div>
+    <div class="ga4d-bar"><div class="ga4d-bar-fill" style="width:1%"></div></div>
+
+    <div class="ga4d-conn">
+      <div class="ga4d-conn-pipe">
+        <div class="ga4d-dot"></div><div class="ga4d-dot"></div><div class="ga4d-dot"></div>
+      </div>
+      <div class="ga4d-conn-arrow">▼</div>
+      <div class="ga4d-conn-label">arrow::to_duckdb() — zero-copy handoff to SQL engine</div>
+    </div>
+
+    <div class="ga4d-stage great">
+      <div class="ga4d-icon">🦆</div>
+      <div class="ga4d-info">
+        <div class="ga4d-loc">Local · DuckDB Virtual Table</div>
+        <div class="ga4d-name">Clean dplyr verbs → SQL → near-native speed</div>
+        <div class="ga4d-desc">Standard dplyr works perfectly. No RAM used until collect(). Analytical speed without cloud costs or memory limits.</div>
+        <div class="ga4d-code">ga4_duck |>
+  group_by(ga_session_id) |>
+  summarise(
+    purchase_flag = max(event_name == "purchase")
+  ) |>
+  collect()   # ← RAM used only here, on the small aggregated result</div>
+      </div>
+      <div class="ga4d-metric">
+        <div class="ga4d-mval">✓</div>
+        <div class="ga4d-mlbl">clean<br>workflow</div>
+      </div>
+    </div>
+    <div class="ga4d-bar"><div class="ga4d-bar-fill" style="width:10%"></div></div>
+
+  </div>
+</div>
+```
