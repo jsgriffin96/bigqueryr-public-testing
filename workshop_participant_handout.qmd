@@ -34,7 +34,7 @@ of the presentation.
 ::: {.callout-note title="Prerequisites — What You Need Before Starting"}
 **Phase 1 (Steps 1–3) requires live GCP credentials. Before the workshop begins:**
 
-- A Google account with **Viewer + Job User** access to a BigQuery project
+- A Google account with **Viewer + Job User** access to a BigQuery project (accessible via [Google Cloud Console](https://console.cloud.google.com))
 - Positron or RStudio installed
 - This file (`workshop_participant_handout.qmd`) open in your editor
 - R packages installed: `bigrquery`, `DBI`, `duckdb`, `arrow`, `dplyr`, `dbplyr`, `httpuv`
@@ -125,19 +125,19 @@ bigrquery::bq_auth(email = "your.email@gmail.com")
 
 ::: {.callout-note title="Two Concepts to Keep Straight"}
 - **Authentication** (`email =`): *Who are you?* — proves your Google identity to the API
-- **Billing** (`billing =`): *Who pays?* — which GCP project is charged for query compute costs
+- **Billing** (`billing =`): *Who pays?* — which GCP project is charged for query compute costs (or tracks Sandbox usage)
 
 These are separate settings and can point to different projects.
 :::
 
 ::: {.callout-important title="Your Turn: Connect to BigQuery"}
 1. In the `bq-connect` chunk below, replace `"your-billing-project-id"` with your GCP
-   billing project ID, then run it.
+   billing project ID (or Sandbox Project ID), then run it.
 2. Run `DBI::dbListTables(con_bq)` and observe the output.
 
 **Checkpoint:** What tables do you see? A successful connection returns a list of
 `events_YYYYMMDD` tables — one per exported day. If you see these, your authentication
-and billing are configured correctly.
+and billing/Sandbox project are configured correctly.
 :::
 
 ```{r}
@@ -148,7 +148,7 @@ and billing are configured correctly.
 #   bigrquery::bigquery(),
 #   project = "your-gcp-project",          # GCP project where your GA4 data lives
 #   dataset = "analytics_XXXXXXXXX",        # Your GA4 dataset ID
-#   billing = "your-billing-project"        # GCP project to charge for query costs
+#   billing = "your-billing-project"        # GCP project to charge for query costs (or Sandbox ID)
 # )
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -157,7 +157,7 @@ con_bq <- DBI::dbConnect(
   bigrquery::bigquery(),
   project = "bigquery-public-data",
   dataset = "ga4_obfuscated_sample_ecommerce",
-  billing = "your-billing-project-id"   # ← Replace with your GCP billing project ID
+  billing = "your-billing-project-id"   # ← Replace with your GCP billing or Sandbox project ID
 )
 
 # Sanity check: list all tables in the connected dataset
